@@ -562,6 +562,7 @@ def run_worker(worker_ref: str, *, require_job_clock: bool = False) -> int:
                 stage = "result_report"
                 accepted = report_once(result_payload)
                 print(f"NEKRONEX scan completed: verdict={accepted['status']}")
+                print("NEKRONEX QA scan classification=archive_structure")
                 return 0
 
             stage = "signature_update"
@@ -587,6 +588,7 @@ def run_worker(worker_ref: str, *, require_job_clock: bool = False) -> int:
             stage = "result_report"
             accepted = report_once(result_payload)
             print(f"NEKRONEX scan completed: verdict={accepted['status']}")
+            print("NEKRONEX QA scan classification=" + ("antivirus_detected" if verdict == "infected" else "antivirus_clean"))
             return 0
         except Exception as exc:
             # Report only a fixed stage/code pair; never send raw exceptions,
