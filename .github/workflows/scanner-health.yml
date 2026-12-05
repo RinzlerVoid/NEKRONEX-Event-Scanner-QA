@@ -27,24 +27,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare runner dependencies and reusable Python environment
+        shell: bash
+        run: bash scanner/prepare-qa-runner.sh
+
       - name: Run scanner unit tests
         shell: bash
         run: python3 -m unittest discover -s tests -v
 
       - name: Install the pinned ClamAV release
         shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3 python3-venv
-          bash scanner/install-qa-clamav.sh
+        run: bash scanner/install-qa-clamav.sh
 
       - name: Prepare Cisco Talos CVD-Update
         shell: bash
         run: |
           set -euo pipefail
-          VENV="$RUNNER_TEMP/nekronex-cvd-venv"
-          python3 -m venv "$VENV"
+          VENV="${NEKRONEX_CVD_VENV:?}"
           "$VENV/bin/python" -m pip install --disable-pip-version-check --no-input --no-cache-dir "cvdupdate==1.2.0"
           mkdir -p "$RUNNER_TEMP/nekronex-cvdupdate-home"
           echo "$VENV/bin" >> "$GITHUB_PATH"
