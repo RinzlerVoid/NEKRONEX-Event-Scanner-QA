@@ -170,15 +170,20 @@ class WorkerTests(unittest.TestCase):
             root = Path(temp_dir)
             system = root / "system"
             system.mkdir()
-            (system / "main.cvd").write_bytes(b"main")
-            (system / "bytecode.cvd").write_bytes(b"bytecode")
-            (system / "daily.cvd").write_bytes(f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii"))
+            header = f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii")
+            for part in ("main", "daily", "bytecode"):
+                (system / f"{part}.cvd").write_bytes(header)
+                (system / f"{part}-28198.cvd.sign").write_bytes(b"stub-signature")
+            (system / "unapproved.ign2").write_bytes(b"do not stage")
+
             with patch("scanner.worker.shutil.which", return_value="/usr/bin/sigtool"), patch(
                 "scanner.worker._run_checked", return_value=type("Result", (), {"returncode": 0, "stdout": "Verification OK.", "stderr": ""})()
             ):
                 result = _verified_system_signatures(root / "cache", system)
                 self.assertIsNotNone(result)
                 self.assertTrue((result / "daily.cvd").is_file())
+                self.assertTrue((result / "daily-28198.cvd.sign").is_file())
+                self.assertFalse((result / "unapproved.ign2").exists())
             with patch("scanner.worker.shutil.which", return_value="/usr/bin/sigtool"), patch(
                 "scanner.worker._run_checked", return_value=type("Result", (), {"returncode": 1, "stdout": "Verification failed.", "stderr": ""})()
             ):
@@ -260,10 +265,11 @@ class WorkerTests(unittest.TestCase):
         from scanner.worker import run_healthcheck
         with patch("scanner.worker.update_signatures") as update, patch(
             "scanner.worker.read_clamav_versions", return_value=("1.5.4", "28197")
-        ), patch("scanner.worker.run_eicar_self_test") as eicar:
+        ), patch("scanner.worker.run_eicar_self_test") as eicar, patch("scanner.worker.verified_scan_database") as verified:
             self.assertEqual(run_healthcheck(), 0)
         update.assert_called_once()
-        eicar.assert_called_once()
+        verified.assert_called_once_with(update.return_value)
+        eicar.assert_called_once_with(verified.return_value.__enter__.return_value)
 
     def test_clamav_subprocesses_never_receive_worker_secrets(self):
         fake_result = type("Result", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
@@ -278,6 +284,57 @@ class WorkerTests(unittest.TestCase):
             self.assertNotIn("NEKRONEX_EVENT_WORKER_TOKEN", child_env)
             self.assertNotIn("NEKRONEX_EVENT_FUNCTION_URL", child_env)
             self.assertIn("PATH", child_env)
+
+    def test_invalid_detached_signature_fails_worker_once_before_scan(self):
+        from scanner import worker
+        ref = "b1234567-1234-1234-1234-123456789012"
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {
+            "NEKRONEX_EVENT_FUNCTION_URL": "https://wfqqfhzwbkkmarselvhf.supabase.co/functions/v1/nekronex-event-asset",
+            "NEKRONEX_EVENT_WORKER_TOKEN": "a" * 48,
+            "RUNNER_TEMP": temp_dir,
+        }, clear=True), patch.object(worker, "download_quarantine_asset", return_value=("b"*64, 12, "fabric", [])), patch.object(
+            worker, "validate_event_jar"
+        ), patch.object(worker, "update_signatures", return_value=Path(temp_dir) / "selected"), patch.object(
+            worker, "verified_scan_database", side_effect=WorkerError("hidden", "CLAMAV_DATABASE_MISSING")
+        ) as verify, patch.object(worker, "post_result", return_value={"accepted": True, "status": "retryable"}) as report, patch.object(
+            worker, "run_eicar_self_test"
+        ) as eicar, patch.object(worker, "scan_file") as scan:
+            self.assertEqual(worker.run_worker(ref), 2)
+            verify.assert_called_once_with(Path(temp_dir) / "selected")
+            eicar.assert_not_called()
+            scan.assert_not_called()
+            report.assert_called_once()
+            self.assertEqual(report.call_args.args[2:], (ref, {
+                "verdict": "error", "errorStage": "signature_update", "errorCode": "CLAMAV_DATABASE_MISSING"
+            }))
+
+    def test_missing_sidecar_does_not_run_sigtool(self):
+        from scanner.worker import verified_scan_database
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Path(temp_dir) / "source"
+            database.mkdir()
+            header = f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii")
+            for part in ("main", "daily", "bytecode"):
+                (database / f"{part}.cvd").write_bytes(header)
+            with patch("scanner.worker.shutil.which", return_value="/usr/bin/sigtool"), patch("scanner.worker._run_checked") as command:
+                with self.assertRaises(WorkerError) as error, verified_scan_database(database):
+                    self.fail("invalid signature must never reach the scanning body")
+                self.assertEqual(error.exception.code, "CLAMAV_DATABASE_MISSING")
+                command.assert_not_called()
+
+    def test_result_transport_failure_does_not_submit_second_verdict(self):
+        from scanner import worker
+        ref = "b1234567-1234-1234-1234-123456789012"
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {
+            "NEKRONEX_EVENT_FUNCTION_URL": "https://wfqqfhzwbkkmarselvhf.supabase.co/functions/v1/nekronex-event-asset",
+            "NEKRONEX_EVENT_WORKER_TOKEN": "a" * 48,
+            "RUNNER_TEMP": temp_dir,
+        }, clear=True), patch.object(worker, "download_quarantine_asset", return_value=("b"*64, 12, "fabric", [])), patch.object(
+            worker, "validate_event_jar", side_effect=worker.ScanRejected("test fixture")
+        ), patch.object(worker, "post_result", side_effect=WorkerError("transport failure", "RESULT_REJECTED")) as report:
+            self.assertEqual(worker.run_worker(ref), 2)
+            report.assert_called_once()
+            self.assertEqual(report.call_args.args[3]["verdict"], "rejected")
 
 
 if __name__ == "__main__":

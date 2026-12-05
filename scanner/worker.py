@@ -8,6 +8,7 @@ The workflow input is only a fresh, one-run opaque worker reference. File bytes 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import base64
 import hashlib
 import json
@@ -223,40 +224,67 @@ def _has_recent_core_signatures(database_dir: Path, max_age_seconds: int = 48 * 
     return 0 <= age <= max_age_seconds
 
 
-def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/var/lib/clamav")) -> Path | None:
-    """Cold-cache recovery using only installed, signed official CVD files.
-    Never download via an alternate URL or bypass the real EICAR test.
-    """
+OFFICIAL_DATABASES = ("main", "daily", "bytecode")
+
+
+def _copy_official_database(source: Path, target: Path, part: str) -> None:
+    db = source / f"{part}.cvd"
+    if db.is_symlink() or not db.is_file():
+        raise WorkerError("Missing official ClamAV database", "CLAMAV_DATABASE_MISSING")
+    header = _daily_signature_header(db)
+    if header is None:
+        raise WorkerError("Invalid official ClamAV database", "CLAMAV_DATABASE_MISSING")
+    names = (f"{part}-{header[0]}.cvd.sign", f"{part}.cvd.sign")
+    sidecars = [source / name for name in names if (source / name).exists() or (source / name).is_symlink()]
+    if not sidecars or any(path.is_symlink() or not path.is_file() for path in sidecars):
+        raise WorkerError("Missing official ClamAV detached signature", "CLAMAV_DATABASE_MISSING")
+    for path in (db, *sidecars):
+        shutil.copyfile(path, target / path.name)
+
+
+def _stage_verified_databases(source: Path, target: Path) -> None:
     sigtool = shutil.which("sigtool")
-    if not sigtool or not _has_recent_core_signatures(system_dir):
+    if not sigtool or source.is_symlink() or not _has_recent_core_signatures(source):
+        raise WorkerError("No recent official ClamAV databases", "CLAMAV_DATABASE_MISSING")
+    try:
+        for part in OFFICIAL_DATABASES:
+            _copy_official_database(source, target, part)
+        if not _has_recent_core_signatures(target):
+            raise WorkerError("Staged ClamAV databases are stale", "CLAMAV_DATABASE_MISSING")
+        for part in OFFICIAL_DATABASES:
+            result = _run_checked(
+                [sigtool, "--fips-limits", "--info", str(target / f"{part}.cvd")], 90,
+                "Official ClamAV verification failed", "CLAMAV_DATABASE_MISSING",
+            )
+            if result.returncode != 0 or "Verification OK" not in (result.stdout or ""):
+                raise WorkerError("Official ClamAV verification failed", "CLAMAV_DATABASE_MISSING")
+    except OSError as exc:
+        raise WorkerError("Official ClamAV staging failed", "CLAMAV_DATABASE_MISSING") from exc
+
+
+@contextmanager
+def verified_scan_database(source: Path):
+    """Only stage the verified official databases and their detached signatures."""
+    with tempfile.TemporaryDirectory(prefix="nekronex-verified-cvd-", dir=source.parent) as temporary:
+        target = Path(temporary)
+        _stage_verified_databases(source, target)
+        yield target
+
+
+def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/var/lib/clamav")) -> Path | None:
+    """Cold-cache recovery: stage only recent, strictly verified system CVD files."""
+    if not _has_recent_core_signatures(system_dir):
         return None
-    required = [system_dir / name for name in ("main.cvd", "daily.cvd")]
-    if not all(path.is_file() and not path.is_symlink() for path in required):
-        return None
-    bytecode = system_dir / "bytecode.cvd"
-    if not bytecode.is_file() or bytecode.is_symlink():
-        return None
-    files = required + [bytecode]
-    # The runner-owned staging directory is distinct from the CVD-Update cache.
     staged = Path(tempfile.mkdtemp(prefix="nekronex-clamav-system-", dir=database_dir.parent))
     accepted = False
     try:
-        for path in files:
-            destination = staged / path.name
-            shutil.copy2(path, destination)
-            result = _run_checked([sigtool, "--info", str(destination)], 90,
-                                  "System database verification failed", "CLAMAV_DATABASE_MISSING")
-            if result.returncode != 0 or "Verification OK" not in (result.stdout or ""):
-                return None
-        if _has_recent_core_signatures(staged):
-            print("NEKRONEX using recent verified system CVD signatures; EICAR still required", file=sys.stderr)
-            accepted = True
-            return staged
-        return None
+        _stage_verified_databases(system_dir, staged)
+        print("NEKRONEX using recent verified system CVD signatures; EICAR still required", file=sys.stderr)
+        accepted = True
+        return staged
     except (OSError, WorkerError):
         return None
     finally:
-        # Unsuccessful staging must not be consumed or cached.
         if not accepted:
             shutil.rmtree(staged, ignore_errors=True)
 
@@ -422,10 +450,11 @@ def run_healthcheck() -> int:
     stage = "signature_update"
     try:
         database_dir = update_signatures(database_dir)
-        stage = "engine_version"
-        engine, signatures = read_clamav_versions(database_dir)
-        stage = "eicar_self_test"
-        run_eicar_self_test(database_dir)
+        with verified_scan_database(database_dir) as verified:
+            stage = "engine_version"
+            engine, signatures = read_clamav_versions(verified)
+            stage = "eicar_self_test"
+            run_eicar_self_test(verified)
         print(f"NEKRONEX scanner health passed: engine={engine}; signatures={signatures}")
         return 0
     except Exception as exc:
@@ -470,12 +499,13 @@ def run_worker(worker_ref: str) -> int:
 
             stage = "signature_update"
             database_dir = update_signatures(database_dir)
-            stage = "engine_version"
-            engine, signatures = read_clamav_versions(database_dir)
-            stage = "eicar_self_test"
-            run_eicar_self_test(database_dir)
-            stage = "virus_scan"
-            verdict = scan_file(jar_path, database_dir)
+            with verified_scan_database(database_dir) as verified:
+                stage = "engine_version"
+                engine, signatures = read_clamav_versions(verified)
+                stage = "eicar_self_test"
+                run_eicar_self_test(verified)
+                stage = "virus_scan"
+                verdict = scan_file(jar_path, verified)
             result_payload = {
                 **common,
                 "verdict": verdict,
@@ -491,14 +521,15 @@ def run_worker(worker_ref: str) -> int:
             # paths, JAR names, URLs, worker references or subprocess output.
             code = exc.code if isinstance(exc, WorkerError) else "UNEXPECTED_WORKER_ERROR"
             safe_stage = stage if stage in SAFE_ERROR_STAGES else "result_report"
-            try:
-                post_result(endpoint, token, worker_ref, {
-                    "verdict": "error",
-                    "errorStage": safe_stage,
-                    "errorCode": code,
-                })
-            except Exception:
-                pass
+            if stage != "result_report":
+                try:
+                    post_result(endpoint, token, worker_ref, {
+                        "verdict": "error",
+                        "errorStage": safe_stage,
+                        "errorCode": code,
+                    })
+                except Exception:
+                    pass
             print(f"NEKRONEX scan failed: stage={safe_stage}; code={code}", file=sys.stderr)
             return 2
 
