@@ -385,6 +385,14 @@ def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, A
     status, response = _request_json(endpoint, token, body)
     if status not in {200, 202} or response.get("accepted") is not True:
         raise WorkerError("Supabase did not accept the scanner result", "RESULT_REJECTED")
+    expected_status = {
+        "clean": "published",
+        "infected": "rejected",
+        "rejected": "rejected",
+        "error": "retryable",
+    }.get(payload.get("verdict"))
+    if expected_status is None or response.get("status") != expected_status:
+        raise WorkerError("Supabase did not confirm the expected result state", "RESULT_REJECTED")
     return response
 
 
@@ -448,7 +456,7 @@ def run_worker(worker_ref: str) -> int:
                 result_payload = {**common, "verdict": "rejected"}
                 stage = "result_report"
                 accepted = post_result(endpoint, token, worker_ref, result_payload)
-                print(f"NEKRONEX scan completed: verdict={accepted.get('status', 'rejected')}")
+                print(f"NEKRONEX scan completed: verdict={accepted['status']}")
                 return 0
 
             stage = "signature_update"
@@ -467,7 +475,7 @@ def run_worker(worker_ref: str) -> int:
             }
             stage = "result_report"
             accepted = post_result(endpoint, token, worker_ref, result_payload)
-            print(f"NEKRONEX scan completed: verdict={accepted.get('status', verdict)}")
+            print(f"NEKRONEX scan completed: verdict={accepted['status']}")
             return 0
         except Exception as exc:
             # Report only a fixed stage/code pair; never send raw exceptions,
