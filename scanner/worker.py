@@ -383,7 +383,7 @@ def scan_file(path: Path, database_dir: Path) -> str:
 def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, Any]) -> dict[str, Any]:
     body = {"action": "worker-result", "workerRef": worker_ref, **payload}
     status, response = _request_json(endpoint, token, body)
-    if status not in {200, 202} or response.get("accepted") is not True:
+    if status != 200 or response.get("accepted") is not True:
         raise WorkerError("Supabase did not accept the scanner result", "RESULT_REJECTED")
     expected_status = {
         "clean": "published",
@@ -393,6 +393,15 @@ def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, A
     }.get(payload.get("verdict"))
     if expected_status is None or response.get("status") != expected_status:
         raise WorkerError("Supabase did not confirm the expected result state", "RESULT_REJECTED")
+    if payload.get("verdict") == "clean":
+        returned_size = response.get("sizeBytes")
+        if (
+            not isinstance(response.get("sha256"), str)
+            or response["sha256"].lower() != payload.get("sha256")
+            or type(returned_size) is not int
+            or returned_size != payload.get("bytes")
+        ):
+            raise WorkerError("Supabase did not confirm the scanned file integrity", "RESULT_REJECTED")
     return response
 
 
