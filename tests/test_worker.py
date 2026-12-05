@@ -336,6 +336,110 @@ class WorkerTests(unittest.TestCase):
             report.assert_called_once()
             self.assertEqual(report.call_args.args[3]["verdict"], "rejected")
 
+    @unittest.skipUnless(__import__("sys").platform.startswith("linux"), "Linux runner watchdog")
+    def test_real_slow_http_download_hits_absolute_deadline(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from scanner import worker
+
+        body = b"synthetic QA content" * 64
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-NEKRONEX-SHA256", hashlib.sha256(body).hexdigest())
+                self.send_header("X-Content-Bytes", str(len(body)))
+                self.send_header("X-NEKRONEX-Part-Sizes", str(len(body)))
+                self.send_header("X-NEKRONEX-Loader", "fabric")
+                self.send_header("Content-Type", "application/java-archive")
+                self.end_headers()
+                try:
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.03)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler) as server, tempfile.TemporaryDirectory() as tmp:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                with patch.dict("os.environ", {}, clear=True):
+                    budget = worker.WorkerBudget()
+                    started = time.monotonic()
+                    with self.assertRaises(worker.PhaseTimeout) as caught, budget.phase(0.25, "DOWNLOAD_FAILED"):
+                        worker.download_quarantine_asset(
+                            f"http://127.0.0.1:{server.server_address[1]}", "a"*48,
+                            "b1234567-1234-1234-1234-123456789012", Path(tmp) / "synthetic.jar",
+                        )
+                    self.assertEqual(caught.exception.code, "DOWNLOAD_FAILED")
+                    self.assertLess(time.monotonic() - started, 2.0)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2.0)
+
+    def test_late_runner_does_not_start_download_or_report(self):
+        from scanner import worker
+        with patch.dict("os.environ", {
+            "NEKRONEX_EVENT_FUNCTION_URL": "https://wfqqfhzwbkkmarselvhf.supabase.co/functions/v1/nekronex-event-asset",
+            "NEKRONEX_EVENT_WORKER_TOKEN": "a"*48,
+            "NEKRONEX_JOB_STARTED_MONOTONIC_NS": "1000000000",
+        }, clear=True), patch.object(worker.time, "monotonic_ns", return_value=302_000_000_000), patch.object(
+            worker, "download_quarantine_asset"
+        ) as download, patch.object(worker, "post_result") as report:
+            with self.assertRaises(WorkerError):
+                worker.run_worker("b1234567-1234-1234-1234-123456789012", require_job_clock=True)
+            download.assert_not_called()
+            report.assert_not_called()
+
+    def test_work_deadline_reserves_report_and_ignores_wall_clock(self):
+        from scanner import worker
+        with patch.dict("os.environ", {"NEKRONEX_JOB_STARTED_MONOTONIC_NS": "1000000000"}, clear=True), patch.object(
+            worker.time, "monotonic_ns", return_value=201_000_000_000
+        ) as clock, patch.object(worker.time, "time", return_value=-10_000):
+            budget = worker.WorkerBudget(require_job_clock=True)
+            self.assertEqual(budget.work_deadline, 1_401_000_000_000)
+            self.assertEqual(budget.report_deadline, 1_491_000_000_000)
+            clock.return_value = budget.work_deadline
+            with self.assertRaises(worker.PhaseTimeout), budget.phase(5, "CLAMAV_SCAN_TIMEOUT"):
+                self.fail("expired work must not run")
+            with budget.phase(5, "RESULT_REJECTED", report=True):
+                pass
+
+    def test_scan_timeout_reports_recoverable_error_once(self):
+        from scanner import worker
+        ref = "b1234567-1234-1234-1234-123456789012"
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {
+            "NEKRONEX_EVENT_FUNCTION_URL": "https://wfqqfhzwbkkmarselvhf.supabase.co/functions/v1/nekronex-event-asset",
+            "NEKRONEX_EVENT_WORKER_TOKEN": "a"*48,
+            "RUNNER_TEMP": temp_dir,
+        }, clear=True), patch.object(worker, "download_quarantine_asset", return_value=("b"*64, 12, "fabric", [])), patch.object(
+            worker, "validate_event_jar"
+        ), patch.object(worker, "update_signatures", return_value=Path(temp_dir)), patch.object(
+            worker, "verified_scan_database"
+        ), patch.object(worker, "read_clamav_versions", return_value=("1.5.5", "28202")), patch.object(
+            worker, "run_eicar_self_test"
+        ), patch.object(worker, "scan_file", side_effect=worker.PhaseTimeout("private details", "CLAMAV_SCAN_TIMEOUT")), patch.object(
+            worker, "post_result", return_value={"accepted": True, "status": "retryable"}
+        ) as report:
+            self.assertEqual(worker.run_worker(ref), 2)
+            report.assert_called_once()
+            self.assertEqual(report.call_args.args[3], {
+                "verdict": "error", "errorStage": "virus_scan", "errorCode": "CLAMAV_SCAN_TIMEOUT"
+            })
+
+    def test_expired_signature_budget_does_not_enter_fallback(self):
+        from scanner import worker
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            worker, "_update_cvd_signatures", side_effect=worker.PhaseTimeout("expired", "CVDUPDATE_TIMEOUT")
+        ), patch.object(worker, "_verified_system_signatures") as fallback:
+            with self.assertRaises(worker.PhaseTimeout):
+                worker.update_signatures(Path(temp) / "cache")
+            fallback.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

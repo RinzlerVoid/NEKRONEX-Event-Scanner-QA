@@ -8,12 +8,13 @@ The workflow input is only a fresh, one-run opaque worker reference. File bytes 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import base64
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,50 @@ class WorkerError(Exception):
     def __init__(self, message: str, code: str = "WORKER_ERROR") -> None:
         super().__init__(message)
         self.code = code if code in SAFE_ERROR_CODES else "WORKER_ERROR"
+
+
+class PhaseTimeout(WorkerError):
+    """Raised by the Linux watchdog; must not be swallowed by fallback."""
+
+
+class WorkerBudget:
+    """Reserve a separate reporting window before the runner can stop us."""
+
+    def __init__(self, require_job_clock: bool = False):
+        now = time.monotonic_ns()
+        raw = os.environ.get("NEKRONEX_JOB_STARTED_MONOTONIC_NS")
+        if raw is None and not require_job_clock:
+            started = now
+        elif raw is not None and raw.isascii() and raw.isdecimal() and len(raw) <= 20:
+            started = int(raw)
+        else:
+            raise WorkerError("Runner monotonic start is missing", "CONFIG_INVALID")
+        elapsed = now - started
+        if elapsed < 0 or elapsed >= 300_000_000_000:
+            raise WorkerError("No time to start processing after runner setup", "CONFIG_INVALID")
+        self.work_deadline = min(now + 1_200_000_000_000, started + 1_500_000_000_000)
+        self.report_deadline = self.work_deadline + 90_000_000_000
+
+    @contextmanager
+    def phase(self, seconds: float, error_code: str, *, report: bool = False):
+        """Bound socket I/O and subprocess waits, including slow buffered reads."""
+        deadline = self.report_deadline if report else self.work_deadline
+        duration = min(seconds, (deadline - time.monotonic_ns()) / 1_000_000_000)
+        if duration <= 0:
+            raise PhaseTimeout("Worker time budget exhausted", error_code)
+        if not hasattr(signal, "setitimer") or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+            raise WorkerError("Worker watchdog unavailable", "CONFIG_INVALID")
+
+        def timed_out(_signum, _frame):
+            raise PhaseTimeout("Worker stage time budget exhausted", error_code)
+
+        old_handler = signal.signal(signal.SIGALRM, timed_out)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, duration)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
 
 
 def _request_json(url: str, token: str, payload: dict[str, Any], timeout: int = 30) -> tuple[int, dict[str, Any]]:
@@ -282,6 +327,8 @@ def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/va
         print("NEKRONEX using recent verified system CVD signatures; EICAR still required", file=sys.stderr)
         accepted = True
         return staged
+    except PhaseTimeout:
+        raise
     except (OSError, WorkerError):
         return None
     finally:
@@ -289,7 +336,7 @@ def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/va
             shutil.rmtree(staged, ignore_errors=True)
 
 
-def _update_cvd_signatures(database_dir: Path) -> None:
+def _update_cvd_signatures(database_dir: Path, update_timeout: int = 900) -> None:
     cvd = shutil.which("cvd")
     if not cvd:
         raise WorkerError("Cisco Talos cvdupdate is not installed", "CVDUPDATE_NOT_INSTALLED")
@@ -309,7 +356,7 @@ def _update_cvd_signatures(database_dir: Path) -> None:
 
     result = _run_checked(
         [cvd, "update"],
-        timeout=900,
+        timeout=update_timeout,
         generic_error="CVD-Update update timed out",
         error_code="CVDUPDATE_TIMEOUT",
     )
@@ -327,11 +374,16 @@ def _update_cvd_signatures(database_dir: Path) -> None:
         raise WorkerError("ClamAV core signature database is missing, invalid or stale", "CLAMAV_DATABASE_MISSING")
 
 
-def update_signatures(database_dir: Path) -> Path:
+def update_signatures(database_dir: Path, *, update_timeout: int | None = None) -> Path:
     database_dir.mkdir(parents=True, exist_ok=True)
     try:
-        _update_cvd_signatures(database_dir)
+        if update_timeout is None:
+            _update_cvd_signatures(database_dir)
+        else:
+            _update_cvd_signatures(database_dir, update_timeout)
         return database_dir
+    except PhaseTimeout:
+        raise
     except WorkerError as exc:
         # Only use a previously verified, genuinely current official database.
         # A download failure without such a database still fails closed.
@@ -464,22 +516,29 @@ def run_healthcheck() -> int:
         return 2
 
 
-def run_worker(worker_ref: str) -> int:
+def run_worker(worker_ref: str, *, require_job_clock: bool = False) -> int:
     endpoint = os.environ.get("NEKRONEX_EVENT_FUNCTION_URL", "").strip()
     token = os.environ.get("NEKRONEX_EVENT_WORKER_TOKEN", "")
     validate_worker_configuration(endpoint, token)
     if not (len(worker_ref) == 36 and worker_ref.count("-") == 4 and all(ch in "0123456789abcdefABCDEF-" for ch in worker_ref)):
         raise WorkerError("The one-run worker reference is invalid")
 
+    budget = WorkerBudget(require_job_clock)
     runner_temp = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
     runner_temp.mkdir(parents=True, exist_ok=True)
     database_dir = runner_temp / "nekronex-clamav-db"
+
+    def report_once(payload):
+        with budget.phase(90, "RESULT_REJECTED", report=True):
+            return post_result(endpoint, token, worker_ref, payload)
+
     with tempfile.TemporaryDirectory(prefix="nekronex-event-scan-", dir=runner_temp) as temporary:
         jar_path = Path(temporary) / "quarantined-event-asset.jar"
         result_payload: dict[str, Any] = {"verdict": "error"}
         stage = "download"
         try:
-            sha256, byte_count, loader, part_hashes = download_quarantine_asset(endpoint, token, worker_ref, jar_path)
+            with budget.phase(180, "DOWNLOAD_FAILED"):
+                sha256, byte_count, loader, part_hashes = download_quarantine_asset(endpoint, token, worker_ref, jar_path)
             common = {
                 "sha256": sha256,
                 "bytes": byte_count,
@@ -489,23 +548,29 @@ def run_worker(worker_ref: str) -> int:
             }
             stage = "jar_validation"
             try:
-                validate_event_jar(str(jar_path), loader)
+                with budget.phase(45, "JAR_REJECTED"):
+                    validate_event_jar(str(jar_path), loader)
             except ScanRejected:
                 result_payload = {**common, "verdict": "rejected"}
                 stage = "result_report"
-                accepted = post_result(endpoint, token, worker_ref, result_payload)
+                accepted = report_once(result_payload)
                 print(f"NEKRONEX scan completed: verdict={accepted['status']}")
                 return 0
 
             stage = "signature_update"
-            database_dir = update_signatures(database_dir)
-            with verified_scan_database(database_dir) as verified:
-                stage = "engine_version"
-                engine, signatures = read_clamav_versions(verified)
-                stage = "eicar_self_test"
-                run_eicar_self_test(verified)
+            with ExitStack() as resources:
+                # Share 450 seconds across update, fallback, and detached verification.
+                with budget.phase(450, "CVDUPDATE_TIMEOUT"):
+                    database_dir = update_signatures(database_dir, update_timeout=270)
+                    verified = resources.enter_context(verified_scan_database(database_dir))
+                with budget.phase(75, "EICAR_SELF_TEST_FAILED"):
+                    stage = "engine_version"
+                    engine, signatures = read_clamav_versions(verified)
+                    stage = "eicar_self_test"
+                    run_eicar_self_test(verified)
                 stage = "virus_scan"
-                verdict = scan_file(jar_path, verified)
+                with budget.phase(450, "CLAMAV_SCAN_TIMEOUT"):
+                    verdict = scan_file(jar_path, verified)
             result_payload = {
                 **common,
                 "verdict": verdict,
@@ -513,7 +578,7 @@ def run_worker(worker_ref: str) -> int:
                 "signatureVersion": signatures,
             }
             stage = "result_report"
-            accepted = post_result(endpoint, token, worker_ref, result_payload)
+            accepted = report_once(result_payload)
             print(f"NEKRONEX scan completed: verdict={accepted['status']}")
             return 0
         except Exception as exc:
@@ -523,7 +588,7 @@ def run_worker(worker_ref: str) -> int:
             safe_stage = stage if stage in SAFE_ERROR_STAGES else "result_report"
             if stage != "result_report":
                 try:
-                    post_result(endpoint, token, worker_ref, {
+                    report_once({
                         "verdict": "error",
                         "errorStage": safe_stage,
                         "errorCode": code,
@@ -544,7 +609,7 @@ def main() -> int:
     if not args.asset_ref:
         parser.error("--asset-ref is required unless --healthcheck is selected")
     try:
-        return run_worker(args.asset_ref)
+        return run_worker(args.asset_ref, require_job_clock=True)
     except WorkerError as exc:
         print(f"NEKRONEX scan failed: stage=configuration; code={exc.code}", file=sys.stderr)
         return 2

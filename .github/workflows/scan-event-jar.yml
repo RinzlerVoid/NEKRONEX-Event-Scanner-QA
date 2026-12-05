@@ -23,6 +23,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Record runner monotonic start
+        shell: bash
+        run: |
+          set -euo pipefail
+          start="$(python3 -c 'import time; print(time.monotonic_ns())')"
+          printf 'NEKRONEX_JOB_STARTED_MONOTONIC_NS=%s\n' "$start" >> "$GITHUB_ENV"
+
       - name: Checkout scanner source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
