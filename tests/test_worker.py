@@ -440,6 +440,40 @@ class WorkerTests(unittest.TestCase):
                 worker.update_signatures(Path(temp) / "cache")
             fallback.assert_not_called()
 
+    def test_scan_limits_are_errors_even_if_clamav_uses_detection_or_success_exit_code(self):
+        from scanner import worker
+        cases = (
+            (1, "fixture.jar: Heuristics.Limits.Exceeded.MaxFiles FOUND", "CLAMAV_SCAN_FAILED"),
+            (2, "fixture.jar: Heuristics.Limits.Exceeded.MaxFileSize FOUND", "CLAMAV_SCAN_FAILED"),
+            (0, "fixture.jar: Heuristics.Limits.Exceeded.MaxScanSize FOUND", "CLAMAV_SCAN_FAILED"),
+            (1, "fixture.jar: Heuristics.Limits.Exceeded.MaxRecursion FOUND", "CLAMAV_SCAN_FAILED"),
+            (1, "fixture.jar: Heuristics.Limits.Exceeded.MaxScanTime FOUND", "CLAMAV_SCAN_TIMEOUT"),
+            (0, "engine did not finish", "CLAMAV_SCAN_FAILED"),
+        )
+        for status, diagnostic, code in cases:
+            with self.subTest(status=status, code=code):
+                completed = type("Result", (), {"returncode": status, "stdout": diagnostic, "stderr": ""})()
+                with patch.object(worker.shutil, "which", return_value="/usr/bin/clamscan"), patch.object(
+                    worker, "_run_checked", return_value=completed
+                ) as run, self.assertRaises(WorkerError) as error:
+                    worker.scan_file(Path("fixture.jar"), Path("signatures"))
+                self.assertEqual(error.exception.code, code)
+                self.assertIn("--alert-exceeds-max=yes", run.call_args.args[0])
+                self.assertIn("--max-scantime=420000", run.call_args.args[0])
+                self.assertEqual(run.call_args.kwargs["timeout"], 450)
+
+    def test_scan_preserves_clean_and_confident_detection(self):
+        from scanner import worker
+        for status, diagnostic, expected in (
+            (0, "", "clean"),
+            (1, "fixture.jar: Test-Signature FOUND", "infected"),
+        ):
+            completed = type("Result", (), {"returncode": status, "stdout": diagnostic, "stderr": ""})()
+            with patch.object(worker.shutil, "which", return_value="/usr/bin/clamscan"), patch.object(
+                worker, "_run_checked", return_value=completed
+            ):
+                self.assertEqual(worker.scan_file(Path("fixture.jar"), Path("signatures")), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

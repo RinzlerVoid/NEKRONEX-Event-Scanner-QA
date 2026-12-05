@@ -449,12 +449,19 @@ def scan_file(path: Path, database_dir: Path) -> str:
         "--infected", "--no-summary", "--stdout",
         "--max-filesize=200M", "--max-scansize=450M", "--max-files=55000",
         "--max-recursion=16", "--alert-encrypted=yes", "--scan-archive=yes",
+        "--alert-exceeds-max=yes", "--max-scantime=420000",
         str(path),
     ]
-    result = _run_checked(command, timeout=1200, generic_error="ClamAV scan timed out or failed", error_code="CLAMAV_SCAN_TIMEOUT")
-    if result.returncode == 0:
+    result = _run_checked(command, timeout=450, generic_error="ClamAV scan timed out or failed", error_code="CLAMAV_SCAN_TIMEOUT")
+    report = (result.stdout or "") + "\n" + (result.stderr or "")
+    # In ClamAV 1.5.5 an internal limit may otherwise return a successful scan.
+    # This signal describes incomplete analysis, not malware.
+    if "Heuristics.Limits.Exceeded" in report:
+        code = "CLAMAV_SCAN_TIMEOUT" if "Heuristics.Limits.Exceeded.MaxScanTime" in report else "CLAMAV_SCAN_FAILED"
+        raise WorkerError("ClamAV stopped before completing the scan", code)
+    if result.returncode == 0 and not report.strip():
         return "clean"
-    if result.returncode == 1:
+    if result.returncode == 1 and any(line.rstrip().endswith(" FOUND") for line in report.splitlines()):
         return "infected"
     # Do not include raw ClamAV output or detected paths/signatures in logs.
     raise WorkerError("ClamAV could not complete the scan", "CLAMAV_SCAN_FAILED")
