@@ -49,7 +49,7 @@ SAFE_ERROR_CODES = {
     "CVDUPDATE_RATE_LIMITED", "CVDUPDATE_BLOCKED", "CVDUPDATE_DNS",
     "CVDUPDATE_EXIT_NONZERO", "CLAMAV_DATABASE_MISSING", "CLAMAV_NOT_INSTALLED",
     "CLAMAV_VERSION_FAILED", "EICAR_SELF_TEST_FAILED", "CLAMAV_SCAN_FAILED",
-    "CLAMAV_SCAN_TIMEOUT", "RESULT_REJECTED", "UNEXPECTED_WORKER_ERROR",
+    "CLAMAV_SCAN_TIMEOUT", "RESULT_REJECTED", "DAILY_UNCONFIRMED", "UNEXPECTED_WORKER_ERROR",
 }
 
 
@@ -600,6 +600,9 @@ def scan_file(path: Path, database_dir: Path) -> str:
 def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, Any]) -> dict[str, Any]:
     body = {"action": "worker-result", "workerRef": worker_ref, **payload}
     status, response = _request_json(endpoint, token, body)
+    if (status == 503 and response.get("accepted") is False
+            and response.get("code") == "daily_unconfirmed"):
+        raise WorkerError("Daily revision not confirmed by QA", "DAILY_UNCONFIRMED")
     if status != 200 or response.get("accepted") is not True:
         raise WorkerError("Supabase did not accept the scanner result", "RESULT_REJECTED")
     expected_status = {
@@ -617,8 +620,15 @@ def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, A
             or response["sha256"].lower() != payload.get("sha256")
             or type(returned_size) is not int
             or returned_size != payload.get("bytes")
+            or type(response.get("signatureIssuedAt")) is not int
+            or response["signatureIssuedAt"] <= 0
+            or response["signatureIssuedAt"] != payload.get("signatureIssuedAt")
+            or not isinstance(response.get("signatureVersion"), str)
+            or not response["signatureVersion"].isdigit()
+            or response["signatureVersion"] != payload.get("signatureVersion")
         ):
-            raise WorkerError("Supabase did not confirm the scanned file integrity", "RESULT_REJECTED")
+            raise WorkerError("Supabase did not confirm bytes and signature receipt", "RESULT_REJECTED")
+        print("NEKRONEX scan receipt matched digest, bytes, revision and issue time")
     return response
 
 
