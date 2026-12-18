@@ -46,7 +46,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
                     worker, "validate_event_jar"
                 ), patch.object(worker, "update_signatures", return_value=pathlib.Path(tmp)), patch.object(
                     worker, "verified_scan_database", return_value=nullcontext(pathlib.Path(tmp))
-                ), patch.object(worker, "read_clamav_versions", return_value=("1.5.5", "28202")), patch.object(
+                ), patch.object(worker, "confirmed_daily_time",return_value=1700000000), patch.object(worker, "read_clamav_versions", return_value=("1.5.5", "28202")), patch.object(
                     worker, "run_eicar_self_test"
                 ), patch.object(worker, "scan_file", return_value="clean"), patch.object(worker, "post_result", side_effect=local_only):
                     self.assertEqual(worker.run_worker("b1234567-1234-1234-1234-123456789012"), 2)

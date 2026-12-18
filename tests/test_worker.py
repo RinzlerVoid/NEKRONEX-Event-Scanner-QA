@@ -265,7 +265,7 @@ class WorkerTests(unittest.TestCase):
         from scanner.worker import run_healthcheck
         with patch("scanner.worker.update_signatures") as update, patch(
             "scanner.worker.read_clamav_versions", return_value=("1.5.4", "28197")
-        ), patch("scanner.worker.run_eicar_self_test") as eicar, patch("scanner.worker.verified_scan_database") as verified:
+        ), patch("scanner.worker.confirmed_daily_time",return_value=1700000000), patch("scanner.worker.run_eicar_self_test") as eicar, patch("scanner.worker.verified_scan_database") as verified:
             self.assertEqual(run_healthcheck(), 0)
         update.assert_called_once()
         verified.assert_called_once_with(update.return_value)
@@ -420,7 +420,7 @@ class WorkerTests(unittest.TestCase):
             worker, "validate_event_jar"
         ), patch.object(worker, "update_signatures", return_value=Path(temp_dir)), patch.object(
             worker, "verified_scan_database"
-        ), patch.object(worker, "read_clamav_versions", return_value=("1.5.5", "28202")), patch.object(
+        ), patch.object(worker, "confirmed_daily_time",return_value=1700000000), patch.object(worker, "read_clamav_versions", return_value=("1.5.5", "28202")), patch.object(
             worker, "run_eicar_self_test"
         ), patch.object(worker, "scan_file", side_effect=worker.PhaseTimeout("private details", "CLAMAV_SCAN_TIMEOUT")), patch.object(
             worker, "post_result", return_value={"accepted": True, "status": "retryable"}

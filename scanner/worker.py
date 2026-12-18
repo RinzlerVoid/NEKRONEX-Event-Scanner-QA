@@ -245,8 +245,13 @@ def _signature_update_failure_code(result: subprocess.CompletedProcess[str]) -> 
 def _daily_signature_header(path: Path) -> tuple[int, int] | None:
     """Read the official 512-byte CVD/CLD header, not the mutable file mtime."""
     try:
+        if path.is_symlink() or not path.is_file():
+            return None
         with path.open("rb") as stream:
-            header = stream.read(512).decode("ascii").strip("\x00 ")
+            raw = stream.read(512)
+            if len(raw) != 512:
+                return None
+            header = raw.decode("ascii").strip("\x00 ")
         fields = header.split(":")
         if len(fields) != 9 or fields[0] != "ClamAV-VDB":
             return None
@@ -256,17 +261,26 @@ def _daily_signature_header(path: Path) -> tuple[int, int] | None:
         return None
 
 
-def _has_recent_core_signatures(database_dir: Path, max_age_seconds: int = 48 * 60 * 60) -> bool:
-    # main is intentionally long-lived. The daily database, not a refreshed
-    # cache timestamp, proves freshness. ClamAV still validates files on load.
+def core_status(database_dir: Path, max_age_seconds: int = 172800) -> str:
+    # Fixed categories only. No paths, user input, database contents or command output.
     if not any((database_dir / f"main.{ext}").is_file() for ext in ("cvd", "cld")):
-        return False
-    daily = [database_dir / f"daily.{ext}" for ext in ("cvd", "cld")]
-    headers = [_daily_signature_header(path) for path in daily if path.is_file()]
-    if len(headers) != 1 or headers[0] is None:
-        return False
-    age = time.time() - headers[0][1]
-    return 0 <= age <= max_age_seconds
+        return "missing_main"
+    paths = [p for p in (database_dir/"daily.cvd", database_dir/"daily.cld") if p.is_file()]
+    if not paths:
+        return "missing_daily"
+    if len(paths) != 1:
+        return "multiple_daily"
+    header = _daily_signature_header(paths[0])
+    if not header:
+        return "invalid_daily"
+    age = time.time() - header[1]
+    if age < 0:
+        return "future_daily"
+    return "recent" if age < max_age_seconds else "expired_daily"
+
+
+def _has_recent_core_signatures(database_dir: Path, max_age_seconds: int = 172800) -> bool:
+    return core_status(database_dir, min(max_age_seconds, 172800)) == "recent"
 
 
 OFFICIAL_DATABASES = ("main", "daily", "bytecode")
@@ -290,10 +304,16 @@ def _copy_official_database(source: Path, target: Path, part: str) -> None:
 def _stage_verified_databases(source: Path, target: Path) -> None:
     sigtool = shutil.which("sigtool")
     if not sigtool or source.is_symlink() or not _has_recent_core_signatures(source):
+        print("CVD stage unavailable", "sigtool" if not sigtool else "link" if source.is_symlink() else core_status(source), file=sys.stderr)
         raise WorkerError("No recent official ClamAV databases", "CLAMAV_DATABASE_MISSING")
     try:
         for part in OFFICIAL_DATABASES:
-            _copy_official_database(source, target, part)
+            try:
+                _copy_official_database(source, target, part)
+            except WorkerError as exc:
+                reason = {"Missing official ClamAV database":"missing_cvd", "Invalid official ClamAV database":"invalid_cvd", "Missing official ClamAV detached signature":"missing_sidecar"}.get(str(exc), "copy_failed")
+                print("CVD validation", part, reason, file=sys.stderr)
+                raise
         if not _has_recent_core_signatures(target):
             raise WorkerError("Staged ClamAV databases are stale", "CLAMAV_DATABASE_MISSING")
         for part in OFFICIAL_DATABASES:
@@ -302,7 +322,9 @@ def _stage_verified_databases(source: Path, target: Path) -> None:
                 "Official ClamAV verification failed", "CLAMAV_DATABASE_MISSING",
             )
             if result.returncode != 0 or "Verification OK" not in (result.stdout or ""):
+                print("CVD validation", part, "sigtool_rejected", file=sys.stderr)
                 raise WorkerError("Official ClamAV verification failed", "CLAMAV_DATABASE_MISSING")
+            print("CVD verified", part, file=sys.stderr)
     except OSError as exc:
         raise WorkerError("Official ClamAV staging failed", "CLAMAV_DATABASE_MISSING") from exc
 
@@ -374,8 +396,57 @@ def _update_cvd_signatures(database_dir: Path, update_timeout: int = 900) -> Non
         raise WorkerError("ClamAV core signature database is missing, invalid or stale", "CLAMAV_DATABASE_MISSING")
 
 
+@contextmanager
+def checked_refresh(database_dir: Path, *, update_timeout: int | None = None):
+    # Recovery is restricted to the SAME revision, before scanning begins.
+    # Even on fallback, require full sigtool checks, freshness and EICAR.
+    with tempfile.TemporaryDirectory(prefix="nx-snapshot-", dir=database_dir.parent) as tmp:
+        previous = Path(tmp)
+        marker = None
+        if not database_dir.is_symlink() and _has_recent_core_signatures(database_dir):
+            try:
+                for name in OFFICIAL_DATABASES:
+                    _copy_official_database(database_dir, previous, name)
+                marker = tuple(_daily_signature_header(previous / f"{name}.cvd") for name in OFFICIAL_DATABASES)
+            except PhaseTimeout:
+                raise
+            except (OSError, WorkerError):
+                marker = None
+        selected = update_signatures(database_dir) if update_timeout is None else update_signatures(database_dir, update_timeout=update_timeout)
+        with ExitStack() as stack:
+            try:
+                trusted = stack.enter_context(verified_scan_database(selected))
+            except PhaseTimeout:
+                raise
+            except WorkerError as error:
+                after = tuple(_daily_signature_header(selected / f"{name}.cvd") for name in OFFICIAL_DATABASES)
+                if error.code != "CLAMAV_DATABASE_MISSING" or not marker or after != marker or None in marker:
+                    raise
+                trusted = stack.enter_context(verified_scan_database(previous))
+                print("CVD revalidated prior snapshot at same revisions", file=sys.stderr)
+            yield trusted
+
+
+def _diagnose(database_dir: Path, stage: str) -> None:
+    # Report only public CVD metadata. Do not log paths, HTTP bodies or job references.
+    status = core_status(database_dir)
+    for name in OFFICIAL_DATABASES:
+        db = database_dir / (name + ".cvd")
+        header = _daily_signature_header(db)
+        if not header:
+            print(f"CVD {stage} {name} {status} absent_or_invalid", file=sys.stderr)
+            continue
+        revision, issued = header
+        sig = any((database_dir / filename).is_file() for filename in
+                  (f"{name}-{revision}.cvd.sign", f"{name}.cvd.sign"))
+        print(f"CVD {stage} {name} {status} revision={revision} issued={issued} sidecar={int(sig)}", file=sys.stderr)
+
+
 def update_signatures(database_dir: Path, *, update_timeout: int | None = None) -> Path:
     database_dir.mkdir(parents=True, exist_ok=True)
+    if database_dir.is_symlink():
+        raise WorkerError("Invalid cache location", "CLAMAV_DATABASE_MISSING")
+    _diagnose(database_dir, "cache")
     try:
         if update_timeout is None:
             _update_cvd_signatures(database_dir)
@@ -390,10 +461,13 @@ def update_signatures(database_dir: Path, *, update_timeout: int | None = None) 
         if _has_recent_core_signatures(database_dir):
             print(f"NEKRONEX CVD-Update deferred ({exc.code}); using recent cached signatures", file=sys.stderr)
             return database_dir
+        print("CVD update", exc.code, core_status(database_dir), file=sys.stderr)
         fallback = _verified_system_signatures(database_dir)
         if fallback is not None:
             return fallback
         raise
+    finally:
+        _diagnose(database_dir, "updated")
 
 
 def read_clamav_versions(database_dir: Path) -> tuple[str, str]:
@@ -415,6 +489,15 @@ def read_clamav_versions(database_dir: Path) -> tuple[str, str]:
     if daily is None:
         raise WorkerError("ClamAV signature version is unavailable", "CLAMAV_VERSION_FAILED")
     return engine[:80], str(daily[0])
+
+
+def confirmed_daily_time(database_dir: Path, signatures: str) -> int:
+    headers = [_daily_signature_header(p) for p in (database_dir/'daily.cvd', database_dir/'daily.cld') if p.is_file()]
+    if (len(headers) != 1 or not headers[0] or str(headers[0][0]) != signatures
+            or not _has_recent_core_signatures(database_dir)
+            or not 0 <= time.time() - headers[0][1] < 172800):
+        raise WorkerError("Unconfirmed daily signatures", "CLAMAV_DATABASE_MISSING")
+    return headers[0][1]
 
 
 def run_eicar_self_test(database_dir: Path) -> None:
@@ -508,10 +591,10 @@ def run_healthcheck() -> int:
     database_dir = runner_temp / "nekronex-clamav-db"
     stage = "signature_update"
     try:
-        database_dir = update_signatures(database_dir)
-        with verified_scan_database(database_dir) as verified:
+        with checked_refresh(database_dir) as verified:
             stage = "engine_version"
             engine, signatures = read_clamav_versions(verified)
+            confirmed_daily_time(verified, signatures)
             stage = "eicar_self_test"
             run_eicar_self_test(verified)
         print(f"NEKRONEX scanner health passed: engine={engine}; signatures={signatures}")
@@ -568,21 +651,25 @@ def run_worker(worker_ref: str, *, require_job_clock: bool = False) -> int:
             with ExitStack() as resources:
                 # Share 450 seconds across update, fallback, and detached verification.
                 with budget.phase(450, "CVDUPDATE_TIMEOUT"):
-                    database_dir = update_signatures(database_dir, update_timeout=270)
-                    verified = resources.enter_context(verified_scan_database(database_dir))
+                    verified = resources.enter_context(checked_refresh(database_dir, update_timeout=270))
                 with budget.phase(75, "EICAR_SELF_TEST_FAILED"):
                     stage = "engine_version"
                     engine, signatures = read_clamav_versions(verified)
+                    issued = confirmed_daily_time(verified, signatures)
                     stage = "eicar_self_test"
                     run_eicar_self_test(verified)
+                    print(f"NEKRONEX EICAR passed engine={engine} signatures={signatures} issued={issued}", file=sys.stderr)
                 stage = "virus_scan"
                 with budget.phase(450, "CLAMAV_SCAN_TIMEOUT"):
                     verdict = scan_file(jar_path, verified)
+                    if confirmed_daily_time(verified, signatures) != issued:
+                        raise WorkerError("Database changed", "CLAMAV_DATABASE_MISSING")
             result_payload = {
                 **common,
                 "verdict": verdict,
                 "engineVersion": engine,
                 "signatureVersion": signatures,
+                "signatureIssuedAt": issued,
             }
             stage = "result_report"
             accepted = report_once(result_payload)
