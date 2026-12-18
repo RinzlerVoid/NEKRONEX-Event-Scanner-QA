@@ -145,7 +145,7 @@ jobs:
           if not header or not worker._has_recent_core_signatures(database):
               raise SystemExit('Daily CVD has no valid recent build date')
           built = header[1]
-          for age, expected in ((-1, False), (0, True), (172800, True), (172801, False)):
+          for age, expected in ((-1, False), (0, True), (172799, True), (172800, False), (172801, False)):
               with patch.object(worker.time, 'time', return_value=built + age):
                   if worker._has_recent_core_signatures(database) != expected:
                       raise SystemExit(f'Unexpected freshness at age {age}s')
