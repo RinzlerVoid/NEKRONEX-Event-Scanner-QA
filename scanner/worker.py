@@ -358,15 +358,59 @@ def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/va
             shutil.rmtree(staged, ignore_errors=True)
 
 
+def reconcile_cache(database_dir: Path, home: Path) -> None:
+    """The CVD and cooldown caches have different save schedules. Trust the file
+    for version selection, never for integrity. Never reset the CDN retry clock."""
+    directory = home / ".cvdupdate"
+    state_path = directory / "state.json"
+    if directory.is_symlink() or state_path.is_symlink():
+        raise WorkerError("Invalid cache", "CVDUPDATE_CONFIG_FAILED")
+    if not state_path.exists():
+        print("CVD state absent", file=sys.stderr)
+        return
+    try:
+        if state_path.stat().st_size > 8_388_608:
+            raise ValueError()
+        state = json.loads(state_path.read_bytes())
+        databases = state["dbs"]
+        if set(databases) != {part + ".cvd" for part in OFFICIAL_DATABASES}:
+            raise ValueError()
+        dirty = False
+        for part in OFFICIAL_DATABASES:
+            name = part + ".cvd"
+            fields = databases[name]
+            version = fields["local version"]
+            retry = fields["retry after"]
+            if (type(version) is not int or not 0 <= version < 2**32
+                    or type(retry) not in (float, int) or not 0 <= retry < 2**40
+                    or fields["url"] != "https://database.clamav.net/" + name):
+                raise ValueError()
+            header = _daily_signature_header(database_dir / name)
+            actual = header[0] if header else 0
+            print(f"CVD state {part} saved={version} actual={actual} cooldown={int(retry > time.time())}", file=sys.stderr)
+            if version != actual:
+                # Invalidate only version-dependent validators. A stale IMS value
+                # can yield 304 even when the archived CVD is an older revision.
+                fields["local version"] = actual
+                fields["last modified"] = 0
+                fields["last checked"] = 0
+                dirty = True
+        if dirty:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+                f.write(json.dumps(state, allow_nan=False).encode())
+            os.replace(f.name, state_path)
+    except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+        raise WorkerError("Invalid updater state", "CVDUPDATE_CONFIG_FAILED") from exc
+
+
 def _update_cvd_signatures(database_dir: Path, update_timeout: int = 900) -> None:
     cvd = shutil.which("cvd")
     if not cvd:
         raise WorkerError("Cisco Talos cvdupdate is not installed", "CVDUPDATE_NOT_INSTALLED")
     database_dir.mkdir(parents=True, exist_ok=True)
 
-    # cvdupdate uses DNS version checks and retains state/cooldown in
-    # $HOME/.cvdupdate. GitHub Actions caches that state together with the
-    # CVD database, avoiding cold downloads from shared cloud runner IPs.
+    if os.environ.get("GITHUB_ACTIONS") == "true" and database_dir.name == "nekronex-clamav-db" and database_dir.parent == Path(os.environ.get("RUNNER_TEMP", "")):
+        reconcile_cache(database_dir, Path.home())
     configured = _run_checked(
         [cvd, "config", "set", "--dbdir", str(database_dir)],
         timeout=30,
@@ -384,6 +428,7 @@ def _update_cvd_signatures(database_dir: Path, update_timeout: int = 900) -> Non
     )
     if result.returncode != 0:
         failure_code = _signature_update_failure_code(result)
+        print("CVD update failed", failure_code, file=sys.stderr)
         # A temporary CDN/DNS cooldown must not discard an already validated,
         # recent database. EICAR is still run after this function, so an unusable
         # cache cannot produce a CLEAN verdict.
@@ -458,6 +503,8 @@ def update_signatures(database_dir: Path, *, update_timeout: int | None = None) 
     except WorkerError as exc:
         # Only use a previously verified, genuinely current official database.
         # A download failure without such a database still fails closed.
+        if exc.code == "CVDUPDATE_CONFIG_FAILED":
+            raise
         if _has_recent_core_signatures(database_dir):
             print(f"NEKRONEX CVD-Update deferred ({exc.code}); using recent cached signatures", file=sys.stderr)
             return database_dir

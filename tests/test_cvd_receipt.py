@@ -68,3 +68,21 @@ class Receipt(unittest.TestCase):
             with self.assertRaises(worker.WorkerError),worker.checked_refresh(self.root):
                 raise worker.WorkerError("scan failed","CLAMAV_DATABASE_MISSING")
             check.assert_called_once()
+
+    def test_state_matches_database_without_changing_cooldown(self):
+        import json
+        folder=self.root.parent/".cvdupdate"
+        folder.mkdir()
+        path=folder/"state.json"
+        state={"dbs":{part+".cvd":{"url":"https://database.clamav.net/"+part+".cvd", "local version":102,"retry after":self.now+5000,"last checked":91,"last modified":90} for part in worker.OFFICIAL_DATABASES}}
+        path.write_text(json.dumps(state))
+        worker.reconcile_cache(self.root, self.root.parent)
+        fixed=json.loads(path.read_bytes())
+        for record in fixed["dbs"].values():
+            self.assertEqual(record["local version"],101)
+            self.assertEqual(record["last modified"],0)
+            self.assertEqual(record["retry after"],self.now+5000)
+        state["dbs"]["daily.cvd"]["url"]="https://example.invalid/"
+        path.write_text(json.dumps(state))
+        with self.assertRaises(worker.WorkerError):
+            worker.reconcile_cache(self.root, self.root.parent)
